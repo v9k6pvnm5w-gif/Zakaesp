@@ -2,7 +2,7 @@ name: build-zakaesp
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: tools
@@ -10,10 +10,10 @@ jobs:
       - name: theos
         run: |
           export THEOS=$HOME/theos
-          git clone —recursive —depth 1 https://github.com/theos/theos.git $THEOS
-          git clone —depth 1 https://github.com/theos/sdks.git $THEOS/sdks
-          echo “THEOS=$THEOS” >> $GITHUB_ENV
-          echo “$THEOS/bin” >> $GITHUB_PATH
+          git clone --recursive -depth 1 https://github.com/theos/theos.git $THEOS
+          git clone --depth 1 https://github.com/theos/sdks.git $THEOS/sdks
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
       - name: build
         run: |
           make clean || true
@@ -21,7 +21,7 @@ jobs:
       - name: collect
         run: |
           mkdir -p out
-          find . -name “*.dylib” -exec cp {} out/ \;
+          find . -name "*.dylib" -exec cp {} out/ \;
           ls -la out
       - uses: actions/upload-artifact@v4
         with:
