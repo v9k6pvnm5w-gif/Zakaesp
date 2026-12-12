@@ -1,36 +1,1427 @@
-name: build-zakaesp
-on: [push, workflow_dispatch]
+name: Build ZakaESP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
-      - name: tools
-        run: brew install ldid xz dpkg || true
-      - name: theos
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write project files
+        run: |
+          rm -rf src
+          mkdir -p src
+          cat > Makefile <<'__ZEOF_MK__'
+          ARCHS = arm64
+          TARGET = iphone:clang:latest:14.0
+          INSTALL_TARGET_PROCESSES = Fortnite
+
+          include $(THEOS)/makefiles/common.mk
+
+          TWEAK_NAME = ZakaESP
+          ZakaESP_FILES = Tweak.xm src/zaka.mm src/overlay.mm
+          ZakaESP_CFLAGS = -fobjc-arc -std=c++17 -Wno-deprecated-declarations -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter
+          ZakaESP_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics
+          ZakaESP_LDFLAGS = -undefined dynamic_lookup
+
+          include $(THEOS_MAKE_PATH)/tweak.mk
+          __ZEOF_MK__
+          cat > control <<'__ZEOF_CTRL__'
+          Package: com.zaka.zakaesp
+          Name: ZakaESP
+          Version: 1.0.0
+          Architecture: iphoneos-arm
+          Description: ZakaESP overlay build
+          Maintainer: Zaka
+          Author: Zaka
+          Section: Tweaks
+          Depends: mobilesubstrate
+          __ZEOF_CTRL__
+          cat > Tweak.xm <<'__ZEOF_TWEAK__'
+          // Tweak.xm - entry point
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+
+          #include "src/zaka.h"
+          #include "src/overlay.h"
+
+          static void zaka_boot(void) {
+              static double lastTry = 0.0;
+
+              zaka::loadConfig();
+              zaka::logLine("---- ZakaESP injected ----");
+              zaka::logLine(std::string("log file: ") + zaka::logPath());
+
+              if (zaka::ready()) {
+                  zaka_overlay_start();
+                  return;
+              }
+
+              NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+              if (now - lastTry < 3.0) return;
+              lastTry = now;
+
+              if (zaka::init()) {
+                  zaka_overlay_start();
+              }
+          }
+
+          %hook UIApplication
+          - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts {
+              BOOL r = %orig;
+
+              NSBundle* bud = [NSBundle mainBundle];
+              NSString* bid = [bud bundleIdentifier] ? [bud bundleIdentifier] : @"";
+              NSString* bpath = [bud bundlePath] ? [bud bundlePath] : @"";
+              BOOL isFn = NO;
+              if ([bid rangeOfString:@"fortnite" options:NSCaseInsensitiveSearch].location != NSNotFound) isFn = YES;
+              if ([bid rangeOfString:@"epicgames" options:NSCaseInsensitiveSearch].location != NSNotFound) isFn = YES;
+              if ([bpath rangeOfString:@"Fortnite" options:NSCaseInsensitiveSearch].location != NSNotFound) isFn = YES;
+              if (!isFn) return r;
+
+              [NSTimer scheduledTimerWithTimeInterval:2.0
+                                              repeats:YES
+                                                block:^(NSTimer* t) {
+                                                    zaka_boot();
+                                                }];
+              return r;
+          }
+          %end
+          __ZEOF_TWEAK__
+          cat > src/zaka.h <<'__ZEOF_ZH__'
+          // zaka.h - engine reader interface (pure C++, no ObjC)
+          #pragma once
+          #include <stdint.h>
+          #include <string>
+          #include <vector>
+
+          namespace zaka {
+
+          struct V3  { double x; double y; double z; V3() : x(0), y(0), z(0) {} };
+          struct Rot { double pitch; double yaw; double roll; Rot() : pitch(0), yaw(0), roll(0) {} };
+
+          struct Cam {
+              V3  loc;
+              Rot rot;
+              double fov;
+              bool ok;
+              Cam() : fov(80.0), ok(false) {}
+          };
+
+          struct Tgt {
+              uintptr_t obj;
+              V3 loc;
+              double dist;
+              Tgt() : obj(0), dist(0) {}
+          };
+
+          void        loadConfig();
+          double      cfgN(const char* key, double def);
+          void        logLine(const std::string& s);
+          std::string logPath();
+
+          bool init();
+          bool ready();
+          Cam  camera();
+          std::vector<Tgt> targets();
+          bool w2s(const V3& world, const Cam& c, double sw, double sh, double& sx, double& sy);
+          bool aimAt(const V3& world);
+          std::string report();
+          void dumpOnce();
+
+          } // namespace zaka
+          __ZEOF_ZH__
+          cat > src/zaka.mm <<'__ZEOF_ZC__'
+          // zaka.cpp - UE4/UE5 iOS arm64 engine reader (GObjects / FNamePool / camera / pawns)
+          // Pure C++: only mach headers are used, so this file has no ObjC dependency.
+          #include "zaka.h"
+
+          #include <mach/mach.h>
+          #include <mach-o/dyld.h>
+          #include <mach-o/loader.h>
+
+          #include <algorithm>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <ctime>
+          #include <map>
+          #include <mutex>
+          #include <string>
+          #include <vector>
+
+          namespace zaka {
+
+          static const double kPi = 3.14159265358979323846;
+
+          // ---------------------------------------------------------------- config
+          static std::map<std::string, double> gCfg;
+
+          double cfgN(const char* key, double def) {
+              if (!key) return def;
+              std::map<std::string, double>::const_iterator it = gCfg.find(std::string(key));
+              if (it == gCfg.end()) return def;
+              return it->second;
+          }
+
+          static bool cfgB(const char* key, bool def) { return cfgN(key, def ? 1.0 : 0.0) != 0.0; }
+
+          // ---------------------------------------------------------------- log
+          static std::string gLogPath;
+
+          std::string logPath() {
+              if (!gLogPath.empty()) return gLogPath;
+              const char* cands[] = {
+                  "/var/mobile/zakaesp.log",
+                  "/var/mobile/zakaesp.cfg.log",
+                  "/private/var/tmp/zakaesp.log",
+                  "/tmp/zakaesp.log"
+              };
+              for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+                  FILE* f = fopen(cands[i], "a");
+                  if (f) {
+                      fclose(f);
+                      gLogPath = std::string(cands[i]);
+                      return gLogPath;
+                  }
+              }
+              gLogPath = std::string("/nonexistent/zakaesp.log");
+              return gLogPath;
+          }
+
+          void logLine(const std::string& s) {
+              const std::string p = logPath();
+              FILE* f = fopen(p.c_str(), "a");
+              if (!f) return;
+              std::fprintf(f, "[%ld] %s\n", (long)std::time(0), s.c_str());
+              fclose(f);
+          }
+
+          // ---------------------------------------------------------------- globals
+          static uintptr_t gBase = 0;
+          static uintptr_t gEnd  = 0;
+
+          static uintptr_t gObjRoot = 0;
+          static uintptr_t gObjArr  = 0;
+          static int32_t   gObjCount = 0;
+          static int32_t   gArrOff = 0x10;
+          static uintptr_t gNames = 0;
+
+          static int32_t   gClassOff = 0x10;
+          static int32_t   gSuperOff = 0x40;
+
+          static int32_t   gPovOff = 0;
+          static int32_t   gPovDbl = 0;
+
+          static int32_t   gRootOff = 0;
+          static int32_t   gLocOff = 0;
+          static int32_t   gLocDbl = 0;
+
+          static int32_t   gCtrlOff = 0;
+
+          static uintptr_t gPC = 0;
+          static uintptr_t gPCM = 0;
+          static uintptr_t gLocalPawn = 0;
+
+          static bool   gReady = false;
+          static double gNextEnum = 0.0;
+
+          static std::mutex gMu;
+          static std::vector<uintptr_t> gPawns;
+
+          static double nowSec() {
+              using namespace std::chrono;
+              return duration<double>(steady_clock::now().time_since_epoch()).count();
+          }
+
+          // ---------------------------------------------------------------- memory
+          static inline bool rd(uintptr_t a, void* out, size_t n) {
+              if (!a || a < 0x1000 || !out || n == 0) return false;
+              vm_size_t got = 0;
+              kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n,
+                                                   (vm_address_t)out, &got);
+              return kr == KERN_SUCCESS && got == (vm_size_t)n;
+          }
+
+          static inline bool wr(uintptr_t a, const void* src, size_t n) {
+              if (!a || !src || n == 0) return false;
+              return vm_write(mach_task_self(), (vm_address_t)a, (vm_address_t)src,
+                              (mach_msg_type_number_t)n) == KERN_SUCCESS;
+          }
+
+          template <class T>
+          static inline bool rdv(uintptr_t a, T& v) { return rd(a, &v, sizeof(T)); }
+
+          static inline bool ptrOk(uintptr_t p) { return p > 0x100000000ull && (p & 7) == 0; }
+
+          // read as much of [a, a+want) as possible; shrinks on failure (objects have
+          // different sizes, and reading past a heap block fails on iOS)
+          static size_t readFlex(uintptr_t a, std::vector<uint8_t>& b, size_t want) {
+              for (size_t n = want; n >= 0x100; n = n >> 1) {
+                  b.assign(n, 0);
+                  if (rd(a, b.data(), n)) return n;
+              }
+              b.clear();
+              return 0;
+          }
+
+          // ---------------------------------------------------------------- names
+          static std::string nameOf(uintptr_t obj);
+
+          static std::string idName(uint32_t id) {
+              std::string out;
+              if (!gNames || !id) return out;
+              uint32_t block = id >> 16;
+              uint32_t off   = id & 0xFFFF;
+              if (block > 0x1FFF) return out;
+              uintptr_t blk = 0;
+              if (!rdv(gNames + 0x10 + (uintptr_t)block * 8, blk) || !ptrOk(blk)) return out;
+              uintptr_t e = blk + (uintptr_t)off * 2;
+              uint16_t hdr = 0;
+              if (!rdv(e, hdr)) return out;
+              int len = (int)(hdr >> 1);
+              bool wide = (hdr & 1) != 0;
+              if (len <= 0 || len > 256) return out;
+              out.resize((size_t)len);
+              if (wide) {
+                  std::vector<uint16_t> tmp((size_t)len, 0);
+                  if (!rd(e + 2, tmp.data(), (size_t)len * 2)) return std::string();
+                  for (int i = 0; i < len; i++) out[(size_t)i] = (char)(tmp[(size_t)i] & 0x7F);
+              } else {
+                  if (!rd(e + 2, &out[0], (size_t)len)) return std::string();
+              }
+              for (size_t i = 0; i < out.size(); i++) {
+                  unsigned char c = (unsigned char)out[i];
+                  if (c < 0x20 || c > 0x7E) out[i] = '?';
+              }
+              return out;
+          }
+
+          static std::string nameOf(uintptr_t obj) {
+              if (!obj) return std::string();
+              uint32_t id = 0;
+              if (!rdv(obj + 0x18, id)) return std::string();
+              return idName(id);
+          }
+
+          static bool isA(uintptr_t obj, const char* frag) {
+              if (!obj || !frag) return false;
+              uintptr_t c = 0;
+              if (!rdv(obj + (uintptr_t)gClassOff, c) || !ptrOk(c)) return false;
+              uintptr_t seen[40];
+              int n = 0;
+              for (int i = 0; i < 40 && c; i++) {
+                  std::string s = nameOf(c);
+                  if (!s.empty() && s.find(frag) != std::string::npos) return true;
+                  bool dup = false;
+                  for (int k = 0; k < n; k++) if (seen[k] == c) { dup = true; break; }
+                  if (dup) return false;
+                  if (n < 40) seen[n++] = c;
+                  uintptr_t up = 0;
+                  if (!rdv(c + (uintptr_t)gSuperOff, up) || !ptrOk(up)) return false;
+                  c = up;
+              }
+              return false;
+          }
+
+          // ---------------------------------------------------------------- image
+          struct Seg { uintptr_t a; uintptr_t b; };
+
+          static void findImage() {
+              uintptr_t bestB = 0, bestE = 0, bestSz = 0;
+              uint32_t cnt = _dyld_image_count();
+              for (uint32_t i = 0; i < cnt; i++) {
+                  const mach_header_64* h = (const mach_header_64*)_dyld_get_image_header(i);
+                  if (!h || h->magic != MH_MAGIC_64 || h->filetype != MH_EXECUTE) continue;
+                  const char* nm = _dyld_get_image_name(i);
+                  if (nm && std::strstr(nm, "dyld")) continue;
+
+                  intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+                  uintptr_t base = (uintptr_t)h;
+                  uintptr_t end  = base;
+                  const uint8_t* p = (const uint8_t*)(h + 1);
+                  for (uint32_t c = 0; c < h->ncmds; c++) {
+                      const load_command* lc = (const load_command*)p;
+                      if (lc->cmdsize < sizeof(load_command)) break;
+                      if (lc->cmd == LC_SEGMENT_64) {
+                          const segment_command_64* sg = (const segment_command_64*)lc;
+                          uintptr_t e = (uintptr_t)(sg->vmaddr + sg->vmsize) + (uintptr_t)slide;
+                          if (e > end) end = e;
+                      }
+                      p += lc->cmdsize;
+                  }
+                  uintptr_t sz = end > base ? end - base : 0;
+                  if (sz > bestSz) { bestSz = sz; bestB = base; bestE = end; }
+              }
+              gBase = bestB;
+              gEnd  = bestE;
+          }
+
+          static std::vector<Seg> dataSegs() {
+              std::vector<Seg> v;
+              if (!gBase) return v;
+              intptr_t slide = 0;
+              uint32_t cnt = _dyld_image_count();
+              for (uint32_t i = 0; i < cnt; i++)
+                  if ((uintptr_t)_dyld_get_image_header(i) == gBase) {
+                      slide = _dyld_get_image_vmaddr_slide(i);
+                      break;
+                  }
+              const mach_header_64* h = (const mach_header_64*)gBase;
+              const uint8_t* p = (const uint8_t*)(h + 1);
+              for (uint32_t c = 0; c < h->ncmds; c++) {
+                  const load_command* lc = (const load_command*)p;
+                  if (lc->cmdsize < sizeof(load_command)) break;
+                  if (lc->cmd == LC_SEGMENT_64) {
+                      const segment_command_64* sg = (const segment_command_64*)lc;
+                      if (std::strncmp(sg->segname, "__DATA", 6) == 0 && sg->vmsize > 0x1000) {
+                          Seg s;
+                          s.a = (uintptr_t)(sg->vmaddr + (uint64_t)slide);
+                          s.b = s.a + (uintptr_t)sg->vmsize;
+                          v.push_back(s);
+                      }
+                  }
+                  p += lc->cmdsize;
+              }
+              return v;
+          }
+
+          // ---------------------------------------------------------------- static scan
+          static bool tryGObjects(uintptr_t addr, const uint8_t* b, size_t avail,
+                                  int32_t& arrOut, uintptr_t& dataOut, int32_t& cntOut) {
+              static const int32_t offs[] = {0x10, 0x18, 0x08, 0x20, 0x28, 0x00};
+              for (int i = 0; i < 6; i++) {
+                  int32_t o = offs[i];
+                  if (avail < (size_t)(o + 16)) continue;
+                  uintptr_t data = 0;
+                  int32_t num = 0, mx = 0;
+                  std::memcpy(&data, b + o, 8);
+                  std::memcpy(&num, b + o + 8, 4);
+                  std::memcpy(&mx, b + o + 12, 4);
+                  if (!ptrOk(data)) continue;
+                  if (num < 20000 || num > 4000000) continue;
+                  if (mx < num || mx > 8000000) continue;
+
+                  int good = 0;
+                  for (int k = 0; k < 6; k++) {
+                      uintptr_t item = 0, obj = 0, vtp = 0;
+                      int64_t idx = (int64_t)k * (int64_t)(num - 1) / 6;
+                      if (!rdv(data + (uintptr_t)idx * 8, item) || !ptrOk(item)) continue;
+                      if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                      if (!rdv(obj, vtp) || vtp < gBase || vtp >= gEnd) continue;
+                      good++;
+                  }
+                  if (good >= 4) { arrOut = o; dataOut = data; cntOut = num; return true; }
+              }
+              return false;
+          }
+
+          static bool looksLikeNamePool(uintptr_t p, const uint8_t* b, size_t avail) {
+              if (avail < 0x18) return false;
+              uint32_t cur = 0, cursor = 0;
+              uintptr_t b0 = 0;
+              std::memcpy(&cur, b + 0x08, 4);
+              std::memcpy(&cursor, b + 0x0C, 4);
+              std::memcpy(&b0, b + 0x10, 8);
+              if (cur > 0x2000 || cursor > 0x80000) return false;
+              if (!ptrOk(b0)) return false;
+              uint16_t hdr = 0;
+              if (!rdv(b0, hdr) || hdr != 8) return false;
+              char t[4] = {0, 0, 0, 0};
+              if (!rd(b0 + 2, t, 4)) return false;
+              return std::memcmp(t, "None", 4) == 0;
+          }
+
+          static void scanStatics() {
+              std::vector<Seg> segs = dataSegs();
+              const size_t CH = 4u << 20;
+              std::vector<uint8_t> buf(CH);
+
+              uintptr_t bestGO = 0, bestArr = 0;
+              int32_t bestCnt = 0, bestOff = 0;
+              uintptr_t bestNames = 0;
+
+              for (size_t si = 0; si < segs.size(); si++) {
+                  const uintptr_t from = segs[si].a;
+                  const uintptr_t to   = segs[si].b;
+                  for (uintptr_t base = from; base + 0x40 < to; base += CH) {
+                      size_t n = (size_t)std::min<uintptr_t>(CH, to - base);
+                      buf.resize(n);
+                      if (!rd(base, buf.data(), n)) continue;
+
+                      for (size_t o = 0; o + 0x40 <= n; o += 8) {
+                          const uintptr_t addr = base + o;
+
+                          if (!bestNames) {
+                              uint32_t cur = 0;
+                              std::memcpy(&cur, buf.data() + o + 0x08, 4);
+                              if (cur < 0x2000 && looksLikeNamePool(addr, buf.data() + o, n - o))
+                                  bestNames = addr;
+                          }
+
+                          uintptr_t data = 0;
+                          int32_t num = 0;
+                          std::memcpy(&data, buf.data() + o + 0x10, 8);
+                          std::memcpy(&num, buf.data() + o + 0x18, 4);
+                          if (ptrOk(data) && num > 40000 && num < 4000000) {
+                              int32_t aoff = 0, cc = 0;
+                              uintptr_t ao = 0;
+                              if (tryGObjects(addr, buf.data() + o, n - o, aoff, ao, cc) && cc > bestCnt) {
+                                  bestGO = addr; bestCnt = cc; bestOff = aoff; bestArr = ao;
+                              }
+                          }
+                      }
+                  }
+              }
+
+              gObjRoot  = bestGO;
+              gObjArr   = bestArr;
+              gObjCount = bestCnt;
+              gArrOff   = bestOff ? bestOff : 0x10;
+              gNames    = bestNames;
+          }
+
+          // ---------------------------------------------------------------- layout
+          static bool detectClassOff() {
+              static const int32_t cands[] = {0x10, 0x18, 0x08, 0x20, 0x28, 0x30};
+              int32_t best = 0, bestScore = 0;
+              for (int t = 0; t < 6; t++) {
+                  int32_t co = cands[t];
+                  int score = 0;
+                  for (int i = 0; i < 48; i++) {
+                      uintptr_t item = 0, obj = 0, cls = 0, meta = 0;
+                      int64_t idx = (int64_t)i * (int64_t)(gObjCount - 1) / 48;
+                      if (!rdv(gObjArr + (uintptr_t)idx * 8, item) || !ptrOk(item)) continue;
+                      if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                      if (!rdv(obj + (uintptr_t)co, cls) || !ptrOk(cls)) continue;
+                      if (!rdv(cls + (uintptr_t)co, meta) || !ptrOk(meta)) continue;
+                      std::string mn = nameOf(meta);
+                      if (mn == "Class" || mn == "BlueprintGeneratedClass" ||
+                          mn == "WidgetBlueprintGeneratedClass") score++;
+                  }
+                  if (score > bestScore) { bestScore = score; best = co; }
+              }
+              if (bestScore < 4) return false;
+              gClassOff = best;
+              return true;
+          }
+
+          static bool detectSuperOff() {
+              uintptr_t klass = 0;
+              for (int i = 0; i < 200 && !klass; i++) {
+                  uintptr_t item = 0, obj = 0, cls = 0;
+                  int64_t idx = (int64_t)i * 997;
+                  if (idx >= gObjCount) break;
+                  if (!rdv(gObjArr + (uintptr_t)idx * 8, item) || !ptrOk(item)) continue;
+                  if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                  if (!rdv(obj + (uintptr_t)gClassOff, cls) || !ptrOk(cls)) continue;
+                  std::string n = nameOf(cls);
+                  if (n == "Class" || n == "BlueprintGeneratedClass") klass = cls;
+              }
+              if (!klass) return false;
+
+              int32_t best = 0, bestDepth = 0;
+              for (int32_t off = 0x18; off <= 0x120; off += 8) {
+                  uintptr_t c = klass;
+                  uintptr_t seen[64];
+                  int n = 0, depth = 0;
+                  std::string last;
+                  while (ptrOk(c) && depth < 60) {
+                      bool dup = false;
+                      for (int k = 0; k < n; k++) if (seen[k] == c) { dup = true; break; }
+                      if (dup) break;
+                      if (n < 64) seen[n++] = c;
+                      last = nameOf(c);
+                      uintptr_t up = 0;
+                      if (!rdv(c + (uintptr_t)off, up) || !ptrOk(up)) break;
+                      c = up;
+                      depth++;
+                  }
+                  if (last == "Object" && depth >= 3 && depth > bestDepth) {
+                      bestDepth = depth;
+                      best = off;
+                  }
+              }
+              if (!best) return false;
+              gSuperOff = best;
+              return true;
+          }
+
+          static bool findChild(uintptr_t obj, const char* frag, int32_t& offOut, uintptr_t& ptrOut) {
+              std::vector<uint8_t> b;
+              if (readFlex(obj, b, 0x1000) == 0) return false;
+              for (size_t o = 0x28; o + 8 <= b.size(); o += 8) {
+                  uintptr_t p = 0;
+                  std::memcpy(&p, b.data() + o, 8);
+                  if (!ptrOk(p)) continue;
+                  if (isA(p, frag)) { offOut = (int32_t)o; ptrOut = p; return true; }
+              }
+              return false;
+          }
+
+          typedef std::vector<uintptr_t> PtrList;
+
+          static void collectPtrs(uintptr_t obj, size_t bytes, PtrList& out, size_t maxN) {
+              out.clear();
+              std::vector<uint8_t> b;
+              if (readFlex(obj, b, bytes) == 0) return;
+              for (size_t o = 0x28; o + 8 <= b.size() && out.size() < maxN; o += 8) {
+                  uintptr_t p = 0;
+                  std::memcpy(&p, b.data() + o, 8);
+                  if (!ptrOk(p)) continue;
+                  out.push_back(p);
+              }
+          }
+
+          // find FMinimalViewInfo (float or double flavour) inside the camera manager
+          static bool findPOV(uintptr_t pcm) {
+              std::vector<uint8_t> b;
+              const size_t n = readFlex(pcm, b, 0x1800);
+              if (n < 0x200) return false;
+
+              // double layout: Location(24) Rotation(12) FOV(4) DesiredFOV(4)
+              for (size_t o = 0; o + 48 <= n; o += 8) {
+                  double l[3];
+                  float  r[3], fov = 0.0f, dfov = 0.0f;
+                  std::memcpy(l, b.data() + o, 24);
+                  std::memcpy(r, b.data() + o + 24, 12);
+                  std::memcpy(&fov, b.data() + o + 36, 4);
+                  std::memcpy(&dfov, b.data() + o + 40, 4);
+                  if (!(std::fabs(l[0]) > 1.0 && std::fabs(l[0]) < 5.0e6)) continue;
+                  if (std::fabs(l[2]) > 2.0e5) continue;
+                  if (!(r[0] > -90.0f && r[0] < 90.0f)) continue;
+                  if (std::fabs(r[1]) > 400.0f || std::fabs(r[2]) > 200.0f) continue;
+                  if (!(fov > 20.0f && fov < 150.0f)) continue;
+                  if (!(dfov > 20.0f && dfov < 150.0f)) continue;
+                  gPovOff = (int32_t)o;
+                  gPovDbl = 1;
+                  return true;
+              }
+
+              // float layout: Location(12) Rotation(12) FOV(4) DesiredFOV(4)
+              for (size_t o = 0; o + 36 <= n; o += 4) {
+                  float f[8];
+                  std::memcpy(f, b.data() + o, sizeof(f));
+                  if (!(std::fabs(f[0]) > 1.0f && std::fabs(f[0]) < 5.0e6f)) continue;
+                  if (!std::isfinite(f[1]) || !std::isfinite(f[2])) continue;
+                  if (!(f[3] > -90.0f && f[3] < 90.0f)) continue;
+                  if (std::fabs(f[4]) > 400.0f || std::fabs(f[5]) > 200.0f) continue;
+                  if (!(f[6] > 20.0f && f[6] < 150.0f)) continue;
+                  if (!(f[7] > 20.0f && f[7] < 150.0f)) continue;
+                  gPovOff = (int32_t)o;
+                  gPovDbl = 0;
+                  return true;
+              }
+              return false;
+          }
+
+          static bool readVecAt(uintptr_t base, int32_t off, int dbl, V3& v) {
+              if (dbl) {
+                  double t[3];
+                  if (!rd(base + (uintptr_t)off, t, sizeof(t))) return false;
+                  v.x = t[0]; v.y = t[1]; v.z = t[2];
+              } else {
+                  float t[3];
+                  if (!rd(base + (uintptr_t)off, t, sizeof(t))) return false;
+                  v.x = (double)t[0]; v.y = (double)t[1]; v.z = (double)t[2];
+              }
+              return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+          }
+
+          static bool findPawnPosition(const Cam& cam) {
+              if (!gLocalPawn) return false;
+
+              PtrList comps;
+              collectPtrs(gLocalPawn, 0x900, comps, 40);
+              if (comps.empty()) return false;
+
+              std::vector<uint8_t> pb;
+              const size_t pn = readFlex(gLocalPawn, pb, 0x900);
+
+              for (size_t i = 0; i < comps.size(); i++) {
+                  uintptr_t comp = comps[i];
+                  if (!isA(comp, "SceneComponent")) continue;
+
+                  int32_t fieldOff = 0;
+                  for (size_t o = 0x28; o + 8 <= pn; o += 8) {
+                      uintptr_t p = 0;
+                      std::memcpy(&p, pb.data() + o, 8);
+                      if (p == comp) { fieldOff = (int32_t)o; break; }
+                  }
+                  if (!fieldOff) continue;
+
+                  double localBest = 1e18;
+                  int32_t localLoc = 0, localDbl = 0;
+                  for (int dbl = 0; dbl < 2; dbl++) {
+                      for (int32_t off = 0x40; off + 24 <= 0x400; off += (dbl ? 8 : 4)) {
+                          V3 v;
+                          if (!readVecAt(comp, off, dbl, v)) continue;
+                          if (std::fabs(v.x) > 5.0e6 || std::fabs(v.y) > 5.0e6 || std::fabs(v.z) > 2.0e6) continue;
+                          if (std::fabs(v.x) < 1.0 && std::fabs(v.y) < 1.0 && std::fabs(v.z) < 1.0) continue;
+                          double dx = v.x - cam.loc.x, dy = v.y - cam.loc.y, dz = v.z - cam.loc.z;
+                          double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                          if (d < localBest) { localBest = d; localLoc = off; localDbl = dbl; }
+                      }
+                  }
+                  if (localLoc && localBest < 2500.0) {
+                      gRootOff = fieldOff;
+                      gLocOff  = localLoc;
+                      gLocDbl  = localDbl;
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          static std::vector<uintptr_t> readPawnComponents(uintptr_t pawn, int maxN) {
+              std::vector<uintptr_t> v;
+              std::vector<uint8_t> b;
+              if (readFlex(pawn, b, 0x900) == 0) return v;
+              for (size_t o = 0x28; o + 8 <= b.size() && (int)v.size() < maxN; o += 8) {
+                  uintptr_t p = 0;
+                  std::memcpy(&p, b.data() + o, 8);
+                  if (!ptrOk(p)) continue;
+                  if (!isA(p, "SceneComponent")) continue;
+                  v.push_back(p);
+              }
+              return v;
+          }
+
+          static bool findLocalPawn(const Cam& cam) {
+              PtrList all;
+              collectPtrs(gPC, 0xC00, all, 200);
+              std::vector<uintptr_t> cands;
+              for (size_t i = 0; i < all.size(); i++) {
+                  if (!isA(all[i], "Pawn")) continue;
+                  std::string n = nameOf(all[i]);
+                  if (n.compare(0, 9, "Default__") == 0) continue;
+                  cands.push_back(all[i]);
+                  if (cands.size() >= 4) break;
+              }
+              if (cands.empty()) return false;
+
+              for (size_t i = 0; i < cands.size(); i++) {
+                  gLocalPawn = cands[i];
+                  gRootOff = 0; gLocOff = 0; gLocDbl = 0;
+                  if (findPawnPosition(cam)) return true;
+              }
+              gLocalPawn = 0;
+              return false;
+          }
+
+          static double normDeg(double a) {
+              while (a > 180.0)  a -= 360.0;
+              while (a < -180.0) a += 360.0;
+              return a;
+          }
+
+          static bool findControlRotation(const Cam& cam) {
+              if (!gPC) return false;
+              std::vector<uint8_t> b;
+              const int32_t n = (int32_t)readFlex(gPC, b, 0x1400);
+              if (n < 0x200) return false;
+              int32_t bestOff = 0;
+              double bestErr = 1e9;
+              for (int32_t o = 0; o + 12 <= n; o += 4) {
+                  float f[3];
+                  std::memcpy(f, b.data() + o, 12);
+                  if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) continue;
+                  if (std::fabs(f[0]) > 89.9f) continue;
+                  if (std::fabs(f[2]) > 1.0f) continue;
+                  double ep = std::fabs((double)f[0] - cam.rot.pitch);
+                  double ey = std::fabs(normDeg((double)f[1] - cam.rot.yaw));
+                  if (ep > 6.0 || ey > 6.0) continue;
+                  double err = ep + ey;
+                  if (err < bestErr) { bestErr = err; bestOff = o; }
+              }
+              if (!bestOff) return false;
+              gCtrlOff = bestOff;
+              return true;
+          }
+
+          // ---------------------------------------------------------------- camera
+          static Cam readCamera() {
+              Cam c;
+              if (!gPCM || !gPovOff) return c;
+
+              if (gPovDbl) {
+                  struct Raw { double l[3]; float r[3]; float fov; float dfov; };
+                  Raw raw;
+                  if (!rd(gPCM + (uintptr_t)gPovOff, &raw, sizeof(raw))) return c;
+                  c.loc.x = raw.l[0]; c.loc.y = raw.l[1]; c.loc.z = raw.l[2];
+                  c.rot.pitch = raw.r[0]; c.rot.yaw = raw.r[1]; c.rot.roll = raw.r[2];
+                  c.fov = raw.fov > 20.0f ? raw.fov : 80.0f;
+              } else {
+                  struct Raw { float l[3]; float r[3]; float fov; float dfov; };
+                  Raw raw;
+                  if (!rd(gPCM + (uintptr_t)gPovOff, &raw, sizeof(raw))) return c;
+                  c.loc.x = raw.l[0]; c.loc.y = raw.l[1]; c.loc.z = raw.l[2];
+                  c.rot.pitch = raw.r[0]; c.rot.yaw = raw.r[1]; c.rot.roll = raw.r[2];
+                  c.fov = raw.fov > 20.0f ? raw.fov : 80.0f;
+              }
+
+              if (!std::isfinite(c.loc.x) || !std::isfinite(c.loc.y) || !std::isfinite(c.loc.z)) return c;
+              if (!std::isfinite(c.rot.pitch) || !std::isfinite(c.rot.yaw)) return c;
+              c.ok = true;
+              return c;
+          }
+
+          Cam camera() { return readCamera(); }
+
+          // ---------------------------------------------------------------- pawns
+          static bool readPawnPos(uintptr_t pawn, V3& v) {
+              if (!gRootOff || !gLocOff) return false;
+              uintptr_t comp = 0;
+              if (!rdv(pawn + (uintptr_t)gRootOff, comp) || !ptrOk(comp)) return false;
+              return readVecAt(comp, gLocOff, gLocDbl, v);
+          }
+
+          static void enumPawns() {
+              std::vector<uintptr_t> out;
+              int limit = (int)cfgN("maxObjects", 200000.0);
+              if (limit <= 0 || limit > gObjCount) limit = gObjCount;
+
+              for (int32_t i = 0; i < limit; i++) {
+                  uintptr_t item = 0, obj = 0;
+                  if (!rdv(gObjArr + (uintptr_t)i * 8, item) || !ptrOk(item)) continue;
+                  if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                  if (obj == gLocalPawn) continue;
+                  if (!isA(obj, "Pawn")) continue;
+                  std::string n = nameOf(obj);
+                  if (n.compare(0, 9, "Default__") == 0) continue;
+                  out.push_back(obj);
+                  if (out.size() > 400) break;
+              }
+
+              std::lock_guard<std::mutex> lk(gMu);
+              gPawns.swap(out);
+          }
+
+          std::vector<Tgt> targets() {
+              std::vector<Tgt> res;
+              Cam c = readCamera();
+              if (!c.ok) return res;
+
+              const double now = nowSec();
+              if (now >= gNextEnum) {
+                  double iv = cfgN("rescan", 12.0);
+                  if (iv < 3.0) iv = 3.0;
+                  gNextEnum = now + iv;
+                  enumPawns();
+              }
+
+              std::vector<uintptr_t> copy;
+              {
+                  std::lock_guard<std::mutex> lk(gMu);
+                  copy = gPawns;
+              }
+
+              const double unit = cfgN("unit", 100.0);
+              const double maxD = cfgN("maxDist", 300.0);
+
+              for (size_t i = 0; i < copy.size(); i++) {
+                  V3 p;
+                  if (!readPawnPos(copy[i], p)) continue;
+                  double dx = p.x - c.loc.x, dy = p.y - c.loc.y, dz = p.z - c.loc.z;
+                  double d = std::sqrt(dx * dx + dy * dy + dz * dz) / unit;
+                  if (!std::isfinite(d) || d < 0.3 || d > maxD) continue;
+                  Tgt t;
+                  t.obj = copy[i];
+                  t.loc = p;
+                  t.dist = d;
+                  res.push_back(t);
+              }
+              return res;
+          }
+
+          bool w2s(const V3& w, const Cam& c, double sw, double sh, double& sx, double& sy) {
+              if (!c.ok || sw < 8.0 || sh < 8.0) return false;
+              const double d2r = kPi / 180.0;
+
+              const double sp = std::sin(c.rot.pitch * d2r), cp = std::cos(c.rot.pitch * d2r);
+              const double syw = std::sin(c.rot.yaw * d2r), cyw = std::cos(c.rot.yaw * d2r);
+              const double sr = std::sin(c.rot.roll * d2r), cr = std::cos(c.rot.roll * d2r);
+
+              const double fx = cp * cyw,  fy = cp * syw,  fz = sp;
+              const double rx = sr * sp * cyw - cr * syw, ry = sr * sp * syw + cr * cyw, rz = -sr * cp;
+              const double ux = -(cr * sp * cyw) - sr * syw, uy = cyw * sr - cr * sp * syw, uz = cr * cp;
+
+              const double dx = w.x - c.loc.x, dy = w.y - c.loc.y, dz = w.z - c.loc.z;
+              const double df = dx * fx + dy * fy + dz * fz;
+              const double dr = dx * rx + dy * ry + dz * rz;
+              const double du = dx * ux + dy * uy + dz * uz;
+
+              if (df < 1.0) return false;
+
+              double hfov = c.fov;
+              if (hfov < 5.0 || hfov > 170.0) hfov = 80.0;
+              const double tanH = std::tan(hfov * 0.5 * d2r);
+              if (tanH < 0.001) return false;
+              const double focal = (sw * 0.5) / tanH;
+
+              sx = sw * 0.5 + (dr / df) * focal;
+              sy = sh * 0.5 - (du / df) * focal;
+              return true;
+          }
+
+          bool aimAt(const V3& w) {
+              if (!gPC || !gCtrlOff) return false;
+              Cam c = readCamera();
+              if (!c.ok) return false;
+
+              const double dx = w.x - c.loc.x, dy = w.y - c.loc.y, dz = w.z - c.loc.z;
+              const double horiz = std::sqrt(dx * dx + dy * dy);
+              if (horiz < 1.0) return false;
+
+              const double r2d = 180.0 / kPi;
+              const double wantYaw = std::atan2(dy, dx) * r2d;
+              const double wantPitch = std::atan2(dz, horiz) * r2d;
+
+              const double dYaw = normDeg(wantYaw - c.rot.yaw);
+              const double dPitch = wantPitch - c.rot.pitch;
+
+              double s = cfgN("aimSmooth", 4.0) / 10.0;
+              if (s < 0.1) s = 0.1;
+              if (s > 1.0) s = 1.0;
+
+              double np = c.rot.pitch + dPitch * s;
+              if (np > 89.0)  np = 89.0;
+              if (np < -89.0) np = -89.0;
+              const double ny = normDeg(c.rot.yaw + dYaw * s);
+
+              float buf[3];
+              buf[0] = (float)np;
+              buf[1] = (float)ny;
+              buf[2] = 0.0f;
+              return wr(gPC + (uintptr_t)gCtrlOff, buf, sizeof(buf));
+          }
+
+          // ---------------------------------------------------------------- init
+          static void resetLayout() {
+              gObjRoot = 0; gObjArr = 0; gObjCount = 0; gNames = 0;
+              gClassOff = 0x10; gSuperOff = 0x40;
+              gPovOff = 0; gPovDbl = 0;
+              gRootOff = 0; gLocOff = 0; gLocDbl = 0;
+              gCtrlOff = 0;
+              gPC = 0; gPCM = 0; gLocalPawn = 0;
+              std::lock_guard<std::mutex> lk(gMu);
+              gPawns.clear();
+          }
+
+          bool init() {
+              if (gReady) return true;
+
+              if (!gObjArr || !gNames) {
+                  findImage();
+                  if (!gBase) { logLine("init: image not found"); return false; }
+                  scanStatics();
+                  if (!gObjArr || !gNames) {
+                      logLine("init: GObjects/GNames not found");
+                      resetLayout();
+                      return false;
+                  }
+                  char b[320];
+                  std::snprintf(b, sizeof(b),
+                                "init: base=0x%llX size=0x%llX GObjects=0x%llX count=%d GNames=0x%llX",
+                                (unsigned long long)gBase, (unsigned long long)(gEnd - gBase),
+                                (unsigned long long)gObjRoot, gObjCount,
+                                (unsigned long long)gNames);
+                  logLine(std::string(b));
+              }
+
+              if (gClassOff == 0x10 && gSuperOff == 0x40) {
+                  if (!detectClassOff()) { logLine("init: class offset not found"); resetLayout(); return false; }
+                  if (!detectSuperOff()) { logLine("init: super offset not found"); resetLayout(); return false; }
+                  char b[128];
+                  std::snprintf(b, sizeof(b), "init: layout class=0x%X super=0x%X", gClassOff, gSuperOff);
+                  logLine(std::string(b));
+              }
+
+              if (!gPC) {
+                  for (int32_t i = 0; i < gObjCount && i < 300000; i++) {
+                      uintptr_t item = 0, obj = 0;
+                      if (!rdv(gObjArr + (uintptr_t)i * 8, item) || !ptrOk(item)) continue;
+                      if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                      std::string n = nameOf(obj);
+                      if (n.compare(0, 9, "Default__") == 0) continue;
+                      if (!isA(obj, "PlayerController")) continue;
+                      int32_t off = 0;
+                      uintptr_t pcm = 0;
+                      if (!findChild(obj, "PlayerCameraManager", off, pcm)) continue;
+                      gPC = obj; gPCM = pcm;
+                      char b[160];
+                      std::snprintf(b, sizeof(b), "init: PC=0x%llX pcm=0x%llX (off 0x%X)",
+                                    (unsigned long long)gPC, (unsigned long long)gPCM, off);
+                      logLine(std::string(b));
+                      break;
+                  }
+                  if (!gPC) { logLine("init: PlayerController not found"); return false; }
+              }
+
+              if (!gPovOff) {
+                  if (!findPOV(gPCM)) { logLine("init: camera POV not found"); return false; }
+                  char b[96];
+                  std::snprintf(b, sizeof(b), "init: pov off=0x%X double=%d", gPovOff, gPovDbl);
+                  logLine(std::string(b));
+              }
+
+              Cam cam = readCamera();
+              if (!cam.ok) { logLine("init: camera not readable"); return false; }
+
+              if (!gLocalPawn) {
+                  if (!findLocalPawn(cam)) { logLine("init: local pawn not found"); return false; }
+                  char b[160];
+                  std::snprintf(b, sizeof(b), "init: pawn=0x%llX root=0x%X loc=0x%X dbl=%d",
+                                (unsigned long long)gLocalPawn, gRootOff, gLocOff, gLocDbl);
+                  logLine(std::string(b));
+              }
+
+              if (!gCtrlOff) {
+                  if (findControlRotation(cam)) {
+                      char b[80];
+                      std::snprintf(b, sizeof(b), "init: aim ctrl=0x%X", gCtrlOff);
+                      logLine(std::string(b));
+                  } else {
+                      logLine("init: ControlRotation not found (aim disabled)");
+                  }
+              }
+
+              enumPawns();
+              gReady = true;
+              logLine(report());
+              logLine("init: READY");
+              return true;
+          }
+
+          bool ready() { return gReady; }
+
+          // ---------------------------------------------------------------- report
+          std::string report() {
+              char b[512];
+              std::string s;
+              s += "== ZakaESP iOS report ==\n";
+              std::snprintf(b, sizeof(b), "image   : 0x%llX\n", (unsigned long long)gBase);
+              s += b;
+              std::snprintf(b, sizeof(b), "GObjects: 0x%llX  count=%d\n", (unsigned long long)gObjRoot, gObjCount);
+              s += b;
+              std::snprintf(b, sizeof(b), "GNames  : 0x%llX\n", (unsigned long long)gNames);
+              s += b;
+              std::snprintf(b, sizeof(b), "layouts : class=0x%X super=0x%X pov=0x%X(dbl=%d) ctrl=0x%X\n",
+                            gClassOff, gSuperOff, gPovOff, gPovDbl, gCtrlOff);
+              s += b;
+              std::snprintf(b, sizeof(b), "pawn    : 0x%llX root=0x%X loc=0x%X(dbl=%d)\n",
+                            (unsigned long long)gLocalPawn, gRootOff, gLocOff, gLocDbl);
+              s += b;
+
+              Cam c = readCamera();
+              if (c.ok) {
+                  std::snprintf(b, sizeof(b), "camera  : %.1f %.1f %.1f | pitch %.1f yaw %.1f roll %.1f | fov %.1f\n",
+                                c.loc.x, c.loc.y, c.loc.z, c.rot.pitch, c.rot.yaw, c.rot.roll, c.fov);
+                  s += b;
+              } else {
+                  s += "camera  : not readable\n";
+              }
+
+              size_t n = 0;
+              {
+                  std::lock_guard<std::mutex> lk(gMu);
+                  n = gPawns.size();
+              }
+              std::snprintf(b, sizeof(b), "pawns   : %d\n", (int)n);
+              s += b;
+
+              std::vector<Tgt> t = targets();
+              for (size_t i = 0; i < t.size() && i < 8; i++) {
+                  std::snprintf(b, sizeof(b), "  target %d: %.0f %.0f %.0f  (%.1fm)\n",
+                                (int)i, t[i].loc.x, t[i].loc.y, t[i].loc.z, t[i].dist);
+                  s += b;
+              }
+              return s;
+          }
+
+          void dumpOnce() {
+              Cam c = readCamera();
+              std::string s = "== dump ==\n";
+              char b[256];
+              std::snprintf(b, sizeof(b), "camera %.1f %.1f %.1f | %.1f %.1f | fov %.1f\n",
+                            c.loc.x, c.loc.y, c.loc.z, c.rot.pitch, c.rot.yaw, c.fov);
+              s += b;
+              int shown = 0;
+              for (int32_t i = 0; i < gObjCount && shown < 40; i++) {
+                  uintptr_t item = 0, obj = 0;
+                  if (!rdv(gObjArr + (uintptr_t)i * 8, item) || !ptrOk(item)) continue;
+                  if (!rdv(item, obj) || !ptrOk(obj)) continue;
+                  if (!isA(obj, "Pawn")) continue;
+                  std::string n = nameOf(obj);
+                  if (n.compare(0, 9, "Default__") == 0) continue;
+                  V3 p;
+                  bool have = readPawnPos(obj, p);
+                  std::snprintf(b, sizeof(b), "  %d %s @0x%llX -> %.0f %.0f %.0f%s\n",
+                                shown, n.c_str(), (unsigned long long)obj, p.x, p.y, p.z,
+                                have ? "" : " (no pos)");
+                  s += b;
+                  shown++;
+              }
+              logLine(s);
+          }
+
+          // ---------------------------------------------------------------- config file
+          void loadConfig() {
+              const char* cands[] = {
+                  "/var/mobile/zakaesp.cfg",
+                  "/private/var/tmp/zakaesp.cfg",
+                  "/tmp/zakaesp.cfg"
+              };
+              FILE* f = 0;
+              for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]) && !f; i++)
+                  f = fopen(cands[i], "r");
+              if (!f) return;
+
+              char line[256];
+              while (fgets(line, sizeof(line), f)) {
+                  char* eq = std::strchr(line, '=');
+                  if (!eq) continue;
+                  *eq = 0;
+                  std::string k(line), v(eq + 1);
+                  std::string kk, vv;
+                  for (size_t i = 0; i < k.size(); i++) if (!std::isspace((unsigned char)k[i])) kk += k[i];
+                  for (size_t i = 0; i < v.size(); i++) if (!std::isspace((unsigned char)v[i])) vv += v[i];
+                  if (kk.empty() || vv.empty()) continue;
+                  double val = 0.0;
+                  if (vv == "true" || vv == "on") val = 1.0;
+                  else if (vv == "false" || vv == "off") val = 0.0;
+                  else val = std::atof(vv.c_str());
+                  gCfg[kk] = val;
+              }
+              fclose(f);
+              logLine("config loaded");
+          }
+
+          } // namespace zaka
+          __ZEOF_ZC__
+          cat > src/overlay.h <<'__ZEOF_OH__'
+          #pragma once
+
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          void zaka_overlay_start(void);
+          void zaka_overlay_stop(void);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          __ZEOF_OH__
+          cat > src/overlay.mm <<'__ZEOF_OM__'
+          // overlay.mm - transparent ESP window + aimbot, drawn on top of the game
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+
+          #include <cmath>
+          #include <cstdio>
+          #include <vector>
+
+          #include "zaka.h"
+          #include "overlay.h"
+
+          using namespace zaka;
+
+          static bool   gEspOn  = true;
+          static bool   gBox    = true;
+          static bool   gLine   = true;
+          static bool   gDist   = true;
+          static bool   gAim    = false;
+          static bool   gMenu   = false;
+          static double gAimFov = 230.0;
+
+          static double gFps = 0.0;
+          static double gLastTick = 0.0;
+          static int    gFrames = 0;
+
+          @interface ZakaView : UIView
+          - (void)tick:(CADisplayLink*)l;
+          - (void)toggleMenu:(id)sender;
+          @end
+
+          static UILabel* mkLabel(CGRect f, CGFloat size) {
+              UILabel* l = [[UILabel alloc] initWithFrame:f];
+              [l setFont:[UIFont boldSystemFontOfSize:size]];
+              [l setTextColor:[UIColor whiteColor]];
+              [l setBackgroundColor:[UIColor clearColor]];
+              return l;
+          }
+
+          @implementation ZakaView {
+              UIButton* _btn;
+              UIView*   _panel;
+          }
+
+          - (instancetype)initWithFrame:(CGRect)f {
+              self = [super initWithFrame:f];
+              if (self) {
+                  self.backgroundColor = [UIColor clearColor];
+                  self.opaque = NO;
+                  self.userInteractionEnabled = YES;
+                  [self buildMenu];
+              }
+              return self;
+          }
+
+          - (void)buildMenu {
+              CGRect sb = [UIScreen mainScreen].bounds;
+              CGFloat bw = 46;
+              _btn = [UIButton buttonWithType:UIButtonTypeCustom];
+              _btn.frame = CGRectMake(sb.size.width - bw - 12, sb.size.height * 0.35, bw, bw);
+              _btn.backgroundColor = [UIColor colorWithRed:0.1 green:0.1 blue:0.1 alpha:0.55];
+              [_btn setTitle:@"Z" forState:UIControlStateNormal];
+              [_btn setTitleColor:[UIColor colorWithRed:0.2 green:1.0 blue:0.4 alpha:1.0]
+                         forState:UIControlStateNormal];
+              _btn.titleLabel.font = [UIFont boldSystemFontOfSize:22];
+              _btn.layer.cornerRadius = bw / 2.0;
+              [_btn addTarget:self action:@selector(toggleMenu:) forControlEvents:UIControlEventTouchUpInside];
+              [self addSubview:_btn];
+
+              _panel = [[UIView alloc] initWithFrame:CGRectMake(sb.size.width - 232, sb.size.height * 0.35 - 250, 220, 240)];
+              _panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.06 blue:0.08 alpha:0.9];
+              _panel.layer.cornerRadius = 12;
+              _panel.hidden = YES;
+              [self addSubview:_panel];
+
+              NSArray* names = @[@"ESP", @"Box", @"Line", @"Distance", @"Aimbot"];
+              for (NSUInteger i = 0; i < names.count; i++) {
+                  UILabel* l = mkLabel(CGRectMake(14, 12 + (CGFloat)i * 44, 120, 30), 15);
+                  l.text = names[i];
+                  [_panel addSubview:l];
+
+                  UISwitch* s = [[UISwitch alloc] initWithFrame:CGRectMake(130, 12 + (CGFloat)i * 44, 60, 30)];
+                  s.on = YES;
+                  switch (i) {
+                      case 0: s.on = gEspOn;  s.tag = 100; break;
+                      case 1: s.on = gBox;    s.tag = 101; break;
+                      case 2: s.on = gLine;   s.tag = 102; break;
+                      case 3: s.on = gDist;   s.tag = 103; break;
+                      default: s.on = gAim;   s.tag = 104; break;
+                  }
+                  [s addTarget:self action:@selector(onSwitch:) forControlEvents:UIControlEventValueChanged];
+                  [_panel addSubview:s];
+              }
+          }
+
+          - (void)onSwitch:(UISwitch*)s {
+              switch (s.tag) {
+                  case 100: gEspOn = s.isOn; break;
+                  case 101: gBox = s.isOn;   break;
+                  case 102: gLine = s.isOn;  break;
+                  case 103: gDist = s.isOn;  break;
+                  case 104: gAim = s.isOn;   break;
+                  default: break;
+              }
+          }
+
+          - (void)toggleMenu:(id)sender {
+              gMenu = !gMenu;
+              _panel.hidden = !gMenu;
+          }
+
+          - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+              if (_btn && CGRectContainsPoint(_btn.frame, p)) return _btn;
+              if (gMenu && _panel && !_panel.hidden && CGRectContainsPoint(_panel.frame, p)) {
+                  UIView* v = [_panel hitTest:[self convertPoint:p toView:_panel] withEvent:e];
+                  return v ? v : _panel;
+              }
+              return nil;
+          }
+
+          - (void)tick:(CADisplayLink*)l {
+              gFrames++;
+              double t = CACurrentMediaTime();
+              if (gLastTick <= 0.0) gLastTick = t;
+              if (t - gLastTick >= 0.5) {
+                  gFps = (double)gFrames / (t - gLastTick);
+                  gFrames = 0;
+                  gLastTick = t;
+              }
+              [self setNeedsDisplay];
+          }
+
+          - (void)drawRect:(CGRect)rect {
+              CGContextRef ctx = UIGraphicsGetCurrentContext();
+              if (!ctx) return;
+              CGContextBeginPath(ctx);
+
+              const CGFloat W = self.bounds.size.width;
+              const CGFloat H = self.bounds.size.height;
+
+              Cam cam = camera();
+              std::vector<Tgt> ts;
+              if (cam.ok) ts = targets();
+
+              if (gAim && cam.ok) {
+                  double best = 1e9;
+                  int bestI = -1;
+                  for (size_t i = 0; i < ts.size(); i++) {
+                      double sx = 0, sy = 0;
+                      if (!w2s(ts[i].loc, cam, (double)W, (double)H, sx, sy)) continue;
+                      double d = std::sqrt((sx - W * 0.5) * (sx - W * 0.5) + (sy - H * 0.5) * (sy - H * 0.5));
+                      if (d < gAimFov && d < best) { best = d; bestI = (int)i; }
+                  }
+                  if (bestI >= 0) aimAt(ts[(size_t)bestI].loc);
+              }
+
+              if (!gEspOn) return;
+
+              if (!cam.ok) {
+                  CGContextSetRGBStrokeColor(ctx, 1, 0.2, 0.2, 0.9);
+                  CGContextStrokeRect(ctx, CGRectMake(10, 10, 4, 4));
+                  return;
+              }
+
+              CGFloat cx = W * 0.5, cy = H * 0.5;
+
+              CGContextSetLineWidth(ctx, 1.0);
+
+              if (gAim) {
+                  CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.35);
+                  CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - gAimFov, cy - gAimFov, gAimFov * 2, gAimFov * 2));
+              }
+
+              UIFont* font = [UIFont boldSystemFontOfSize:11];
+              NSDictionary* attrs = @{
+                  NSFontAttributeName: font,
+                  NSForegroundColorAttributeName: [UIColor colorWithRed:0.3 green:1.0 blue:0.4 alpha:1.0]
+              };
+
+              for (size_t i = 0; i < ts.size(); i++) {
+                  V3 base = ts[i].loc;
+                  V3 head = base; head.z += 88.0;
+                  V3 feet = base; feet.z -= 88.0;
+
+                  double hx = 0, hy = 0, fx = 0, fy = 0;
+                  if (!w2s(head, cam, (double)W, (double)H, hx, hy)) continue;
+                  if (!w2s(feet, cam, (double)W, (double)H, fx, fy)) continue;
+
+                  CGFloat h = (CGFloat)(fy - hy);
+                  if (h < 6 || h > H * 1.5) continue;
+                  CGFloat w = h * 0.55;
+
+                  if (gBox) {
+                      CGContextSetRGBStrokeColor(ctx, 0.3, 1.0, 0.4, 0.9);
+                      CGContextStrokeRect(ctx, CGRectMake((CGFloat)fx - w * 0.5, (CGFloat)hy, w, h));
+                  }
+                  if (gLine) {
+                      CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.6);
+                      CGContextBeginPath(ctx);
+                      CGContextMoveToPoint(ctx, cx, H - 8);
+                      CGContextAddLineToPoint(ctx, (CGFloat)fx, (CGFloat)fy);
+                      CGContextStrokePath(ctx);
+                  }
+                  if (gDist) {
+                      NSString* s = [NSString stringWithFormat:@"%.0fm", ts[i].dist];
+                      [s drawAtPoint:CGPointMake((CGFloat)fx - w * 0.5, (CGFloat)hy - 13) withAttributes:attrs];
+                  }
+              }
+
+              NSString* info = [NSString stringWithFormat:@"ZakaESP  %d tgt  %.0f fps", (int)ts.size(), gFps];
+              [info drawAtPoint:CGPointMake(10, 24) withAttributes:attrs];
+          }
+
+          @end
+
+          static UIWindow*          gWin = nil;
+          static ZakaView*          gView = nil;
+          static CADisplayLink*     gLink = nil;
+
+          void zaka_overlay_start(void) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (gWin) return;
+                  UIWindow* win = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+                  win.windowLevel = UIWindowLevelAlert + 5.0;
+                  win.backgroundColor = [UIColor clearColor];
+                  win.opaque = NO;
+
+                  UIViewController* vc = [[UIViewController alloc] init];
+                  vc.view.backgroundColor = [UIColor clearColor];
+                  win.rootViewController = vc;
+
+                  ZakaView* v = [[ZakaView alloc] initWithFrame:win.bounds];
+                  v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                  [win addSubview:v];
+
+                  win.hidden = NO;
+                  gWin = win;
+                  gView = v;
+
+                  gLink = [CADisplayLink displayLinkWithTarget:v selector:@selector(tick:)];
+                  [gLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+              });
+          }
+
+          void zaka_overlay_stop(void) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (gLink) { [gLink invalidate]; gLink = nil; }
+                  if (gWin) { gWin.hidden = YES; gWin = nil; }
+                  gView = nil;
+              });
+          }
+          __ZEOF_OM__
+          cat > zakaesp.cfg <<'__ZEOF_CFG__'
+          # ZakaESP settings. Put this file at /var/mobile/zakaesp.cfg on the device.
+          # unit      = engine units per meter (Fortnite uses 100 = centimeters)
+          # maxDist   = ignore targets farther than this (meters)
+          # aimSmooth = 1 (instant) .. 10 (slow)
+          unit = 100
+          maxDist = 300
+          aimSmooth = 4
+          maxObjects = 350000
+          __ZEOF_CFG__
+
+      - name: Setup Theos
         run: |
           set -e
-          export THEOS=$HOME/theos
-          rm -rf "$THEOS"
-          git clone --recursive --shallow-submodules --depth 1 https://github.com/theos/theos.git "$THEOS"
-          rm -rf "$THEOS/sdks"
-          git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          echo "$THEOS/bin" >> $GITHUB_PATH
-      - name: build
+          brew install ldid dpkg xz || brew upgrade ldid dpkg xz || true
+          rm -rf "$HOME/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          xcode-select -p
+
+      - name: Build
         run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
           make clean || true
-          make FINALPACKAGE=1 DEBUG=0
-      - name: collect
+          if ! make package FINALPACKAGE=1 DEBUG=0; then
+            echo "::warning::package failed, trying plain build"
+            make FINALPACKAGE=1 DEBUG=0 || true
+          fi
+          echo "---- build finished ----"
+
+      - name: Collect
         run: |
           mkdir -p out
-          find . -path "./out" -prune -o -name "*.dylib" -exec cp {} out/ \;
+          find . -name "*.dylib" -not -path "./out/*" -exec cp -v {} out/ \;
+          find . -name "*.deb" -not -path "./out/*" -exec cp -v {} out/ \;
           ls -la out
-          if [ -z "$(ls -A out 2>/dev/null)" ]; then
-            echo "No .dylib files were built."
-            exit 1
-          fi
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
         with:
-          name: ZakaESP-dylib
-          path: out/*.dylib
+          name: ZakaESP-ios
+          path: out/*
+          if-no-files-found: error
+
+      - name: Show tree on failure
+        if: failure()
+        run: |
+          pwd
+          ls -la
+          find . -maxdepth 2 -type f | head -60
