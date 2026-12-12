@@ -9,20 +9,27 @@ jobs:
         run: brew install ldid xz dpkg || true
       - name: theos
         run: |
+          set -e
           export THEOS=$HOME/theos
-          git clone --recursive --depth 1 https://github.com/theos/theos.git $THEOS
-          git clone --depth 1 https://github.com/theos/sdks.git $THEOS/sdks
+          rm -rf "$THEOS"
+          git clone --recursive --shallow-submodules --depth 1 https://github.com/theos/theos.git "$THEOS"
+          rm -rf "$THEOS/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$THEOS/sdks"
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           echo "$THEOS/bin" >> $GITHUB_PATH
       - name: build
         run: |
           make clean || true
-          make package FINALPACKAGE=1 DEBUG=0
+          make FINALPACKAGE=1 DEBUG=0
       - name: collect
         run: |
           mkdir -p out
-          find . -name "*.dylib" -exec cp {} out/ \;
+          find . -path "./out" -prune -o -name "*.dylib" -exec cp {} out/ \;
           ls -la out
+          if [ -z "$(ls -A out 2>/dev/null)" ]; then
+            echo "No .dylib files were built."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ZakaESP-dylib
