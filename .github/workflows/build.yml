@@ -1,0 +1,29 @@
+name: build-zakaesp
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: brew install ldid xz dpkg || true
+      - name: theos
+        run: |
+          export THEOS=$HOME/theos
+          git clone —recursive —depth 1 https://github.com/theos/theos.git $THEOS
+          git clone —depth 1 https://github.com/theos/sdks.git $THEOS/sdks
+          echo “THEOS=$THEOS” >> $GITHUB_ENV
+          echo “$THEOS/bin” >> $GITHUB_PATH
+      - name: build
+        run: |
+          make clean || true
+          make package FINALPACKAGE=1 DEBUG=0
+      - name: collect
+        run: |
+          mkdir -p out
+          find . -name “*.dylib” -exec cp {} out/ \;
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZakaESP-dylib
+          path: out/*.dylib
